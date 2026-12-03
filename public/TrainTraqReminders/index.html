@@ -368,25 +368,16 @@
             const employeeRange = XLSX.utils.decode_range(employeeSheet['!ref']);
             const [employeeIdCol, startDateCol, endDateCol] = employeeColumns;
             console.log('EmployeeAWPs column mapping:', employeeColumns.map(col => XLSX.utils.encode_col(col)));
-            // Tableau may export Employee_ID twice. Prefer the first matching column,
-            // but stop if another identical header contains a conflicting populated ID.
+            // Tableau can export duplicate Employee_ID fields with different meanings.
+            // The report's primary UIN is the first matching ID column (normally A).
+            // Ignore later duplicates; never substitute their values for the primary ID.
             const duplicateIdColumns = employeeHeader.headers.filter(h =>
                 h.col !== employeeIdCol &&
                 normalizeHeader(h.label) === normalizeHeader(employeeHeader.headers.find(first => first.col === employeeIdCol).label));
-            for (const duplicate of duplicateIdColumns) {
-                for (let row = employeeHeader.row + 1; row <= employeeRange.e.r; row++) {
-                    const primary = employeeSheet[XLSX.utils.encode_cell({r: row, c: employeeIdCol})];
-                    const secondary = employeeSheet[XLSX.utils.encode_cell({r: row, c: duplicate.col})];
-                    const first = String(primary?.v ?? '').trim();
-                    const second = String(secondary?.v ?? '').trim();
-                    const comparable = value => /^\d+$/.test(value) ? value.replace(/^0+(?=\d)/, '') : value;
-                    if (second && comparable(first) !== comparable(second)) {
-                        throw new Error('EmployeeAWPs: duplicate Employee ID columns ' +
-                            XLSX.utils.encode_col(employeeIdCol) + ' and ' + duplicate.letter +
-                            ' differ at Excel row ' + (row + 1) +
-                            '. Verify which ID column is correct before processing.');
-                    }
-                }
+            if (duplicateIdColumns.length) {
+                console.warn('EmployeeAWPs: using Employee ID in column ' +
+                    XLSX.utils.encode_col(employeeIdCol) + '; ignoring duplicate header(s) in ' +
+                    duplicateIdColumns.map(h => h.letter).join(', '));
             }
 
             // Process employee data with correct columns
