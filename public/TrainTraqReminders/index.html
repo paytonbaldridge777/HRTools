@@ -183,15 +183,19 @@
         }
 
         // Reports may have blank or title rows before the actual column names.
+        function matchesRequiredHeader(label, aliases, sheetName) {
+            const normalized = normalizeHeader(label);
+            return aliases.some(alias => normalized === normalizeHeader(alias) ||
+                (sheetName === 'EmployeeAWPs' && normalized.includes(normalizeHeader(alias))));
+        }
+
         function findHeaderRow(sheet, requirements, sheetName) {
             if (!sheet['!ref']) return {row: 0, headers: []};
             const range = XLSX.utils.decode_range(sheet['!ref']);
             let best = {row: range.s.r, headers: [], score: -1};
             for (let row = range.s.r; row <= Math.min(range.e.r, range.s.r + 19); row++) {
                 const headers = readSheetHeaders(sheet, row);
-                const score = requirements.filter(req => headers.some(h => req.aliases.some(alias =>
-                    normalizeHeader(h.label) === normalizeHeader(alias) ||
-                    (sheetName === 'EmployeeAWPs' && h.label.toLowerCase().includes(alias))))).length;
+                const score = requirements.filter(req => headers.some(h => matchesRequiredHeader(h.label, req.aliases, sheetName))).length;
                 if (score > best.score || (score === best.score && best.headers.every(h => !h.label) && headers.some(h => h.label))) {
                     best = {row, headers, score};
                 }
@@ -202,9 +206,7 @@
 
         function validateRequiredHeaders(sheetName, headers, requirements, row = 0) {
             const matches = requirements.map(required => {
-                const found = headers.find(header => required.aliases.some(alias =>
-                    normalizeHeader(header.label) === normalizeHeader(alias) ||
-                    (sheetName === 'EmployeeAWPs' && header.label.toLowerCase().includes(alias))));
+                const found = headers.find(header => matchesRequiredHeader(header.label, required.aliases, sheetName));
                 return found ? found.col : null;
             });
             const missing = requirements.filter((_, i) => matches[i] === null);
@@ -222,7 +224,9 @@
                 const words = req.label.toLowerCase().split(/[^a-z0-9]+/).filter(word => word.length > 2);
                 const likely = unfamiliar.filter(header => {
                     const actual = normalizeHeader(header.label);
-                    return words.filter(word => actual.includes(word)).length >= 2;
+                    const direction = words.find(word => word === 'start' || word === 'end');
+                    return (!direction || actual.includes(direction)) &&
+                        words.filter(word => actual.includes(word)).length >= 2;
                 });
                 return likely.length ? req.label + ': ' +
                     likely.map(h => h.letter + ' "' + h.label + '"').join(', ') : null;
@@ -356,14 +360,34 @@
             // Fail safely on renamed/removed columns rather than marking all staff for removal.
             const employeeRequirements = [
                 { label: 'Employee ID / UIN', aliases: ['employee id', 'uin'] },
-                { label: 'Work Period Start', aliases: ['work period start'] },
-                { label: 'Work Period End', aliases: ['work period end'] }
+                { label: 'Work Period Start', aliases: ['work period start', 'Annual_Work_Period_Start_Date'] },
+                { label: 'Work Period End', aliases: ['work period end', 'Annual_Work_Period_End_Date'] }
             ];
             const employeeHeader = findHeaderRow(employeeSheet, employeeRequirements, 'EmployeeAWPs');
             const employeeColumns = validateRequiredHeaders('EmployeeAWPs', employeeHeader.headers, employeeRequirements, employeeHeader.row);
             const employeeRange = XLSX.utils.decode_range(employeeSheet['!ref']);
             const [employeeIdCol, startDateCol, endDateCol] = employeeColumns;
             console.log('EmployeeAWPs column mapping:', employeeColumns.map(col => XLSX.utils.encode_col(col)));
+            // Tableau may export Employee_ID twice. Prefer the first matching column,
+            // but stop if another identical header contains a conflicting populated ID.
+            const duplicateIdColumns = employeeHeader.headers.filter(h =>
+                h.col !== employeeIdCol &&
+                normalizeHeader(h.label) === normalizeHeader(employeeHeader.headers.find(first => first.col === employeeIdCol).label));
+            for (const duplicate of duplicateIdColumns) {
+                for (let row = employeeHeader.row + 1; row <= employeeRange.e.r; row++) {
+                    const primary = employeeSheet[XLSX.utils.encode_cell({r: row, c: employeeIdCol})];
+                    const secondary = employeeSheet[XLSX.utils.encode_cell({r: row, c: duplicate.col})];
+                    const first = String(primary?.v ?? '').trim();
+                    const second = String(secondary?.v ?? '').trim();
+                    const comparable = value => /^\d+$/.test(value) ? value.replace(/^0+(?=\d)/, '') : value;
+                    if (second && comparable(first) !== comparable(second)) {
+                        throw new Error('EmployeeAWPs: duplicate Employee ID columns ' +
+                            XLSX.utils.encode_col(employeeIdCol) + ' and ' + duplicate.letter +
+                            ' differ at Excel row ' + (row + 1) +
+                            '. Verify which ID column is correct before processing.');
+                    }
+                }
+            }
 
             // Process employee data with correct columns
             for (let row = employeeHeader.row + 1; row <= employeeRange.e.r; row++) {
@@ -433,7 +457,10 @@
             if (Object.keys(employeeData).length > 0) {
                 console.log("Sample UINs from EmployeeAWPs:", Object.keys(employeeData).slice(0, 5));
             } else {
-                console.error("WARNING: No employee records loaded! Check if columns L and M contain valid dates.");
+                throw new Error('EmployeeAWPs: no valid employee records were found. Check Employee ID in column ' +
+                    XLSX.utils.encode_col(employeeIdCol) + ', Work Period Start in column ' +
+                    XLSX.utils.encode_col(startDateCol) + ', and Work Period End in column ' +
+                    XLSX.utils.encode_col(endDateCol) + ' for valid IDs and dates.');
             }
             
             // Cross-reference and find UINs that need highlighting
