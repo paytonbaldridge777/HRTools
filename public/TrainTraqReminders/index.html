@@ -167,12 +167,12 @@
             return String(value == null ? '' : value).toLowerCase().replace(/[^a-z0-9]/g, '');
         }
 
-        function readSheetHeaders(sheet) {
+        function readSheetHeaders(sheet, row = 0) {
             if (!sheet['!ref']) return [];
             const range = XLSX.utils.decode_range(sheet['!ref']);
             const headers = [];
             for (let col = range.s.c; col <= range.e.c; col++) {
-                const cell = sheet[XLSX.utils.encode_cell({r: 0, c: col})];
+                const cell = sheet[XLSX.utils.encode_cell({r: row, c: col})];
                 headers.push({
                     col,
                     letter: XLSX.utils.encode_col(col),
@@ -182,7 +182,25 @@
             return headers;
         }
 
-        function validateRequiredHeaders(sheetName, headers, requirements) {
+        // Reports may have blank or title rows before the actual column names.
+        function findHeaderRow(sheet, requirements, sheetName) {
+            if (!sheet['!ref']) return {row: 0, headers: []};
+            const range = XLSX.utils.decode_range(sheet['!ref']);
+            let best = {row: range.s.r, headers: [], score: -1};
+            for (let row = range.s.r; row <= Math.min(range.e.r, range.s.r + 19); row++) {
+                const headers = readSheetHeaders(sheet, row);
+                const score = requirements.filter(req => headers.some(h => req.aliases.some(alias =>
+                    normalizeHeader(h.label) === normalizeHeader(alias) ||
+                    (sheetName === 'EmployeeAWPs' && h.label.toLowerCase().includes(alias))))).length;
+                if (score > best.score || (score === best.score && best.headers.every(h => !h.label) && headers.some(h => h.label))) {
+                    best = {row, headers, score};
+                }
+                if (score === requirements.length) break;
+            }
+            return best;
+        }
+
+        function validateRequiredHeaders(sheetName, headers, requirements, row = 0) {
             const matches = requirements.map(required => {
                 const found = headers.find(header => required.aliases.some(alias =>
                     normalizeHeader(header.label) === normalizeHeader(alias) ||
@@ -196,7 +214,7 @@
             const matchedColumns = new Set(matches.filter(index => index !== null));
             const unfamiliar = discovered.filter(header => !matchedColumns.has(header.col));
             const lines = [
-                'Worksheet "' + sheetName + '" has missing or renamed required columns:',
+                'Worksheet "' + sheetName + '" has missing or renamed required columns (candidate header row ' + (row + 1) + '; searched up to 20 rows):',
                 ...missing.map(req => '  - Missing: ' + req.label +
                     ' (expected: ' + req.aliases.join(' or ') + ')')
             ];
@@ -231,6 +249,7 @@
             // Add a small delay to show loading animation
             setTimeout(() => {
                 try {
+                    analysisResults = null;
                     analysisResults = analyzeWorkbook(workbookData);
                     displayResults(analysisResults);
                     createHighlightedFile(workbookData, analysisResults);
@@ -239,6 +258,9 @@
                     showStatus('Analysis complete! Download your Excel file and create Addendum A below.', 'success');
                 } catch (error) {
                     document.getElementById('loading').classList.add('hidden');
+                    analysisResults = null;
+                    ['results', 'downloadBtn', 'addendumPreview', 'emailViewer'].forEach(id => document.getElementById(id).classList.add('hidden'));
+                    ['addendumBtn', 'emailBtn'].forEach(id => document.getElementById(id).disabled = true);
                     showStatus('Error processing file: ' + error.message, 'error');
                 }
             }, 500);
@@ -272,13 +294,14 @@
             
             // Extract UINs from OverdueCourses
             // These fields are read by position below; reject reordered headers.
-            const overdueHeaders = readSheetHeaders(overdueSheet);
             const overdueRequirements = [
                 {label: 'UIN (column A)', aliases: ['uin', 'employee id']},
                 {label: 'Name (column B)', aliases: ['name', 'employee name']},
                 {label: 'Email (column C)', aliases: ['email', 'email address']}
             ];
-            validateRequiredHeaders('OverdueCourses', overdueHeaders, overdueRequirements);
+            const overdueHeader = findHeaderRow(overdueSheet, overdueRequirements, 'OverdueCourses');
+            const overdueHeaders = overdueHeader.headers;
+            validateRequiredHeaders('OverdueCourses', overdueHeaders, overdueRequirements, overdueHeader.row);
             for (let index = 0; index < overdueRequirements.length; index++) {
                 const header = overdueHeaders.find(h => h.col === index);
                 if (!header || !overdueRequirements[index].aliases.some(alias =>
@@ -294,7 +317,7 @@
             
             console.log("Processing OverdueCourses sheet...");
             
-            for (let row = 1; row <= overdueRange.e.r; row++) {
+            for (let row = overdueHeader.row + 1; row <= overdueRange.e.r; row++) {
                 const uinCell = overdueSheet[`A${row + 1}`];
                 const nameCell = overdueSheet[`B${row + 1}`];
                 const emailCell = overdueSheet[`C${row + 1}`];
@@ -325,23 +348,25 @@
             console.log(`Found ${overdueUINs.length} valid UINs in OverdueCourses`);
             
             // Extract employee data with date ranges
-            const employeeRange = XLSX.utils.decode_range(employeeSheet['!ref']);
             const employeeData = {};
             
             console.log("Processing EmployeeAWPs sheet...");
             console.log(`EmployeeAWPs range: ${employeeSheet['!ref']}`);
             
             // Fail safely on renamed/removed columns rather than marking all staff for removal.
-            const employeeColumns = validateRequiredHeaders('EmployeeAWPs', readSheetHeaders(employeeSheet), [
+            const employeeRequirements = [
                 { label: 'Employee ID / UIN', aliases: ['employee id', 'uin'] },
                 { label: 'Work Period Start', aliases: ['work period start'] },
                 { label: 'Work Period End', aliases: ['work period end'] }
-            ]);
+            ];
+            const employeeHeader = findHeaderRow(employeeSheet, employeeRequirements, 'EmployeeAWPs');
+            const employeeColumns = validateRequiredHeaders('EmployeeAWPs', employeeHeader.headers, employeeRequirements, employeeHeader.row);
+            const employeeRange = XLSX.utils.decode_range(employeeSheet['!ref']);
             const [employeeIdCol, startDateCol, endDateCol] = employeeColumns;
             console.log('EmployeeAWPs column mapping:', employeeColumns.map(col => XLSX.utils.encode_col(col)));
 
             // Process employee data with correct columns
-            for (let row = 1; row <= employeeRange.e.r; row++) {
+            for (let row = employeeHeader.row + 1; row <= employeeRange.e.r; row++) {
                 const uinCell = employeeSheet[XLSX.utils.encode_cell({r: row, c: employeeIdCol})];
                 const startDateCell = employeeSheet[XLSX.utils.encode_cell({r: row, c: startDateCol})];
                 const endDateCell = employeeSheet[XLSX.utils.encode_cell({r: row, c: endDateCol})];
@@ -484,6 +509,8 @@
                 uinsToHighlight: uinsToHighlight,
                 analysis: analysis,
                 inCurrentPeriod: analysis.filter(a => a.isInRange).length,
+                overdueHeaderRow: overdueHeader.row,
+                employeeHeaderRow: employeeHeader.row,
                 columnIndices: {
                     employeeId: employeeIdCol,
                     startDate: startDateCol,
@@ -525,8 +552,8 @@
             const employeeSheet = workbook.Sheets['EmployeeAWPs'];
             
             // Convert to arrays for easier processing
-            const overdueData = XLSX.utils.sheet_to_json(overdueSheet, {header: 1});
-            const employeeData = XLSX.utils.sheet_to_json(employeeSheet, {header: 1});
+            const overdueData = XLSX.utils.sheet_to_json(overdueSheet, {header: 1, range: {...XLSX.utils.decode_range(overdueSheet['!ref']), s: {r: 0, c: 0}}, blankrows: true});
+            const employeeData = XLSX.utils.sheet_to_json(employeeSheet, {header: 1, range: {...XLSX.utils.decode_range(employeeSheet['!ref']), s: {r: 0, c: 0}}, blankrows: true});
             
             // Get the column indices we found during analysis
             const colIndices = results.columnIndices;
@@ -535,7 +562,7 @@
             
             // Create employee lookup for date ranges using correct column indices
             const employeeLookup = {};
-            for (let i = 1; i < employeeData.length; i++) {
+            for (let i = results.employeeHeaderRow + 1; i < employeeData.length; i++) {
                 const row = employeeData[i];
                 const uin = row[colIndices.employeeId]; // Use dynamic column
                 const startDate = row[colIndices.startDate]; // Use dynamic column
@@ -605,28 +632,10 @@
             
             console.log(`Created lookup with ${Object.keys(employeeLookup).length} entries`);
             
-            // Find UIN column in OverdueCourses sheet and detect header row
-            let overdueUinCol = 0; // Default to column A
-            let overdueHeaderRow = 0; // Default to row 0
+            const overdueUinCol = 0;
+            const overdueHeaderRow = results.overdueHeaderRow;
             const overdueRange = XLSX.utils.decode_range(overdueSheet['!ref']);
-            
-            // Find the row that contains "UIN" - that's the header row
-            for (let row = 0; row <= Math.min(5, overdueRange.e.r); row++) {
-                for (let col = 0; col <= overdueRange.e.c; col++) {
-                    const cell = overdueSheet[XLSX.utils.encode_cell({r: row, c: col})];
-                    if (cell && cell.v) {
-                        const cellValue = cell.v.toString().toLowerCase().trim();
-                        if (cellValue === 'uin' || cellValue === 'employee id') {
-                            overdueHeaderRow = row;
-                            overdueUinCol = col;
-                            console.log(`Found header row at row ${row + 1}, UIN at column ${XLSX.utils.encode_col(col)}`);
-                            break;
-                        }
-                    }
-                }
-                if (overdueHeaderRow > 0 || overdueUinCol > 0) break;
-            }
-            
+
             // Extract headers from the correct row
             const actualHeaders = [];
             for (let col = 0; col <= overdueRange.e.c; col++) {
@@ -1029,22 +1038,9 @@
             const overdueSheet = workbookData.Sheets['OverdueCourses'];
             const overdueRange = XLSX.utils.decode_range(overdueSheet['!ref']);
             
-            // Find header row and column indices
-            let headerRow = 0;
+            const headerRow = analysisResults.overdueHeaderRow;
             let columnIndices = {};
-            
-            // Find the row that contains "UIN" - that's the header row
-            for (let row = 0; row <= Math.min(5, overdueRange.e.r); row++) {
-                for (let col = 0; col <= overdueRange.e.c; col++) {
-                    const cell = overdueSheet[XLSX.utils.encode_cell({r: row, c: col})];
-                    if (cell && cell.v && cell.v.toString().toLowerCase().trim() === 'uin') {
-                        headerRow = row;
-                        break;
-                    }
-                }
-                if (headerRow > 0) break;
-            }
-            
+
             // Map column names to indices
             const headerNames = ['uin', 'name', 'email', 'last paid date', 'workstation', 'workstation name', 
                                  'adloc', 'adloc name', 'sfs', 'course number', 'course name'];
@@ -1321,18 +1317,7 @@
 		  const overdueSheet = workbookData.Sheets['OverdueCourses'];
 		  const rng = XLSX.utils.decode_range(overdueSheet['!ref']);
 
-		  // Find header row (same logic you already use in generateEmails)
-		  let headerRow = 0;
-		  for (let row = 0; row <= Math.min(5, rng.e.r); row++) {
-			for (let col = 0; col <= rng.e.c; col++) {
-			  const cell = overdueSheet[XLSX.utils.encode_cell({ r: row, c: col })];
-			  if (cell && typeof cell.v === 'string' && cell.v.toLowerCase().trim() === 'uin') {
-				headerRow = row;
-				break;
-			  }
-			}
-			if (headerRow > 0) break;
-		  }
+		  const headerRow = analysisResults.overdueHeaderRow;
 
 		  // Build column index map (lowercased header -> index)
 		  const columnIndices = {};
