@@ -18,14 +18,16 @@ When setting up your Cloudflare Pages project, use the following build configura
 - **Build command**: `npm run build`
 - **Build output directory**: `dist`
 - **Root directory**: `/` (or leave empty)
-- **Environment variables**: None required for basic deployment
+- **Node.js version**: Use the version in the root `.nvmrc` file (also used by GitHub Actions). If `NODE_VERSION` is configured in Cloudflare, set it to the same version or remove the override.
+- **Environment variables**: None required for basic deployment if `.nvmrc` is honored.
 
 ### Build Command Details
 
 The build command `npm run build` does the following:
-1. Runs TypeScript type checking via `astro check`
-2. Builds the static site via `astro build`
-3. Outputs to the `dist/` directory
+1. Builds the static site via `astro build`
+2. Outputs to the `dist/` directory
+
+GitHub Actions runs a separate build verification on pushes and pull requests targeting `main` or `develop`. It uses `npm ci` to install locked dependencies and does not deploy the site or upload build artifacts. Cloudflare performs its own deployment.
 
 ## Branch Deployments
 
@@ -170,7 +172,7 @@ Enable Cloudflare Web Analytics:
 ### Build Failures
 
 1. **Check build logs** in Cloudflare Pages dashboard
-2. **Verify Node.js version**: Ensure Cloudflare uses Node.js 18 or higher
+2. **Verify Node.js version**: Ensure Cloudflare uses the Node.js 24 LTS version specified in `.nvmrc`. Check both production and preview environment overrides.
 3. **Clear build cache**: Try redeploying with "Clear cache and deploy"
 
 ### Access Issues
